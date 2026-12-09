@@ -3,5 +3,19 @@
   "include": [],
   "exclude": [],
   "public_only": true,
-  "disable_fork_actions": true
+  "disable_fork_actions": true,
+  "ignore_tags": {
+    "couai/crossdesk": [
+      "latest"
+    ],
+    "couai/open-ai-canvas": [
+      "v1.9.1"
+    ],
+    "couai/reims-go": [
+      "dev"
+    ]
+  },
+  "allow_unrelated_branches": [
+    "couai/dsh-purge-safe"
+  ]
 }
