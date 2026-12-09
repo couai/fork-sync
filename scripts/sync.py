@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import quote
 
 from releases import api, sync_releases
@@ -35,7 +36,7 @@ def discover(client, config):
     return [{"repository": r["name"]} for r in sorted(repositories, key=lambda r: r["name"].lower())]
 
 
-def sync_branch(client, repository, dry_run=False):
+def sync_branch(client, repository, dry_run=False, *, allow_unrelated=False):
     target = repository["full_name"]
     branch = repository["default_branch"]
     source = repository["parent"]["full_name"]
@@ -43,9 +44,22 @@ def sync_branch(client, repository, dry_run=False):
     target_path = f"repos/{target}/git/ref/heads/{quote(branch, safe='')}"
     source_sha = client(f"repos/{source}/git/ref/heads/{quote(source_branch, safe='')}")["object"]["sha"]
     before = client(target_path)["object"]["sha"]
-    comparison = client(f"repos/{target}/compare/{source_sha}...{before}")
     report = {"upstream": source, "branch": branch, "upstream_branch": source_branch,
-              "upstream_sha": source_sha, "previous_sha": before, "behind_by": comparison["behind_by"]}
+              "upstream_sha": source_sha, "previous_sha": before}
+    try:
+        comparison = client(f"repos/{target}/compare/{source_sha}...{before}")
+    except HTTPError as error:
+        if not allow_unrelated or error.code != 404:
+            raise
+        try:
+            message = json.loads(error.read()).get("message", "")
+        except (ValueError, AttributeError):
+            message = ""
+        if not isinstance(message, str) or not message.startswith("No common ancestor"):
+            raise
+        print(f"::warning::No common ancestor for {target}:{branch}; branch left untouched", flush=True)
+        return {**report, "behind_by": None, "status": "skipped_unrelated_history"}
+    report["behind_by"] = comparison["behind_by"]
     if not comparison["behind_by"]:
         return {**report, "status": "up_to_date"}
     if dry_run:
@@ -62,8 +76,13 @@ def sync_branch(client, repository, dry_run=False):
     return {**report, "status": "synced", "result_sha": after}
 
 
-def sync_tags(client, source, target, dry_run=False):
+def sync_tags(client, source, target, dry_run=False, *, ignored_tags=()):
+    ignored_refs = {f"refs/tags/{tag}" for tag in ignored_tags}
     source_tags = {r["ref"]: r["object"]["sha"] for r in client(f"repos/{source}/git/matching-refs/tags/")}
+    skipped = sorted(source_tags.keys() & ignored_refs)
+    for ref in skipped:
+        del source_tags[ref]
+        print(f"Skipping configured tag {ref} for {target}", flush=True)
     target_tags = {r["ref"]: r["object"]["sha"] for r in client(f"repos/{target}/git/matching-refs/tags/")}
     conflicts = [ref for ref, sha in source_tags.items() if ref in target_tags and target_tags[ref] != sha]
     if conflicts:
@@ -74,7 +93,7 @@ def sync_tags(client, source, target, dry_run=False):
             result = client(f"repos/{target}/git/refs", "POST", {"ref": ref, "sha": sha})
             if result["object"]["sha"] != sha:
                 raise RuntimeError(f"Tag verification failed: {ref}")
-    return {"checked": len(source_tags), "created": 0 if dry_run else len(missing), "missing": len(missing)}
+    return {"checked": len(source_tags), "created": 0 if dry_run else len(missing), "missing": len(missing), "skipped": skipped}
 
 
 def sync_repository(client, config, name, dry_run=False, release_sync=sync_releases):
@@ -89,9 +108,12 @@ def sync_repository(client, config, name, dry_run=False, release_sync=sync_relea
         if permissions["enabled"]:
             # Synchronization runs centrally, so inherited workflows cannot publish over mirrored assets.
             client(f"repos/{target}/actions/permissions", "PUT", {"enabled": False})
-    branch = sync_branch(client, repository, dry_run)
-    tags = sync_tags(client, source, target, dry_run)
-    releases = release_sync(source, target, dry_run)
+    branch = sync_branch(client, repository, dry_run,
+                         allow_unrelated=target.lower() in config.get("allow_unrelated_branches", ()))
+    ignored_tags = frozenset(config.get("ignore_tags", {}).get(target.lower(), ()))
+    tags = sync_tags(client, source, target, dry_run, ignored_tags=ignored_tags)
+    release_options = {"ignored_tags": ignored_tags} if ignored_tags else {}
+    releases = release_sync(source, target, dry_run, **release_options)
     return {"repository": target, "dry_run": dry_run, "branch": branch, "tags": tags, "releases": releases}
 
 

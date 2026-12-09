@@ -80,17 +80,25 @@ def upload(repository, release_id, asset, path):
             return json.load(response)
 
 
-def sync_releases(source, target, dry_run=False):
+def sync_releases(source, target, dry_run=False, *, ignored_tags=()):
     releases = [r for r in pages(f"repos/{source}/releases") if not r["draft"]]
     existing = {r["tag_name"]: r for r in pages(f"repos/{target}/releases")}
     latest = (optional(f"repos/{source}/releases/latest") or {}).get("tag_name")
     target_latest = (optional(f"repos/{target}/releases/latest") or {}).get("tag_name")
+    if latest in ignored_tags:
+        eligible = [r for r in releases if r["tag_name"] not in ignored_tags and not r["prerelease"]]
+        latest = max(eligible, key=lambda r: r["published_at"])["tag_name"] if eligible else None
     totals = {"releases_checked": 0, "releases_created": 0, "releases_updated": 0,
-              "tags_checked": 0, "assets_uploaded": 0, "asset_labels_updated": 0}
+              "tags_checked": 0, "assets_uploaded": 0, "asset_labels_updated": 0,
+              "releases_skipped": 0, "incomplete_assets_skipped": 0}
 
     # Oldest first, preserving the upstream's explicitly selected latest release.
     for release in sorted(releases, key=lambda r: r["published_at"]):
         tag = release["tag_name"]
+        if tag in ignored_tags:
+            print(f"Skipping configured release {tag} for {target}", flush=True)
+            totals["releases_skipped"] += 1
+            continue
         totals["releases_checked"] += 1
         tag_path = "git/ref/tags/" + quote(tag, safe="")
         source_ref = api(f"repos/{source}/{tag_path}")
@@ -100,6 +108,20 @@ def sync_releases(source, target, dry_run=False):
             raise RuntimeError(f"Tag {tag} differs from upstream; retained the existing target tag")
         if not target_ref and not dry_run:
             raise RuntimeError(f"Missing tag {tag}; the code/tag sync job must run first")
+
+        source_assets = []
+        incomplete = False
+        for asset in pages(f"repos/{source}/releases/{release['id']}/assets"):
+            if asset.get("state") == "starter":
+                incomplete = True
+                totals["incomplete_assets_skipped"] += 1
+                print(f"Skipping incomplete upstream asset {tag}/{asset['name']} (state=starter)", flush=True)
+                continue
+            source_assets.append(asset)
+        if incomplete and not source_assets:
+            print(f"Deferring {tag}: upstream has no completed assets yet", flush=True)
+            totals["releases_skipped"] += 1
+            continue
 
         metadata = {"tag_name": tag, "name": release.get("name") or "",
                     "body": release.get("body") or "", "prerelease": release["prerelease"]}
@@ -111,7 +133,6 @@ def sync_releases(source, target, dry_run=False):
                 # Publish only after every asset has been uploaded and verified.
                 destination = api(f"repos/{target}/releases", "POST", {**metadata, "draft": True})
 
-        source_assets = list(pages(f"repos/{source}/releases/{release['id']}/assets"))
         target_assets = {} if not destination else {
             a["name"]: a for a in pages(f"repos/{target}/releases/{destination['id']}/assets")
         }

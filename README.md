@@ -34,3 +34,9 @@ python3 -m unittest discover -s tests -v
 实际验证应包括：首次补齐、无变化复跑、默认分支和标签一致性、Release 元数据与全部附件 SHA-256 一致。设计见 [docs/design/fork-sync.md](docs/design/fork-sync.md)。
 
 2026-11-11 首次部署核验通过：12 个公开 fork、164 个标签、52 个 Releases、160 个附件；全部附件 SHA-256 一致。[全量同步记录](https://github.com/couai/fork-sync/actions/runs/42987248501)。
+
+### 单仓库例外
+
+- `ignore_tags` 以小写 `owner/repo` 为键，列出精确的标签名。同步会跳过这些标签及其同名 Release，不删除或覆盖已有标签或附件。其他标签的冲突仍会报错。CrossDesk 跳过滚动的 `latest`；Open AI Canvas 保留旧的 `v1.9.1` 标签，继续同步后续版本。
+- `allow_unrelated_branches` 仅用于指定仓库。GitHub 明确报告两个分支没有共同祖先时，保留 fork 分支、发出警告，并继续处理标签与 Release。其他错误仍会失败；再次有共同祖先后会恢复普通同步。
+- GitHub 上标为 `starter` 的附件还未完成上传。同步记录并跳过此类附件；如果该 Release 只有未完成的附件，则留待下次检查。普通附件的下载与校验错误仍会失败。
